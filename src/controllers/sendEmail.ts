@@ -1,88 +1,149 @@
 import { Request, Response } from "express";
-import { TransactionalEmailsApi, SendSmtpEmail } from "@getbrevo/brevo";
+import {
+  TransactionalEmailsApi,
+  SendSmtpEmail,
+  TransactionalEmailsApiApiKeys
+} from "@getbrevo/brevo";
 
 /**
- * Envía un email transaccional usando Brevo API
- * Soporta tanto texto plano (textContent) como HTML (htmlContent)
+ * Envía un email transaccional usando Brevo API.
+ * Soporta texto plano o HTML, incluyendo headers, replyTo y adjuntos.
+ * Acepta tanto formato simplificado como formato Brevo API.
  */
 export const sendEmail = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { 
-      toEmail, 
-      toName, 
-      subject, 
-      textContent, 
-      htmlContent,
+    // Soporta ambos formatos: simplificado y formato Brevo API
+    const {
+      // Formato simplificado
+      toEmail,
+      toName,
       senderName,
       senderEmail,
+      // Formato Brevo API
+      sender,
+      to,
+      // Campos comunes
+      subject,
+      textContent,
+      htmlContent,
+      replyTo,
+      replyToEmail,
+      replyToName,
+      headers,
+      attachments,
+      attachment
     } = req.body;
 
-    // Validaciones
-    if (!toEmail || !subject) {
-      res.status(400).json({ 
-        success: false, 
-        error: "Faltan campos requeridos: toEmail, subject" 
+    // -------- Normaliza datos (acepta ambos formatos) --------
+    let finalSender;
+    if (sender) {
+      finalSender = sender;
+    } else {
+      finalSender = {
+        name: senderName || "Remitente",
+        email: senderEmail || process.env.SENDER_EMAIL || ""
+      };
+    }
+
+    let finalTo;
+    if (to && Array.isArray(to)) {
+      finalTo = to;
+    } else if (toEmail) {
+      finalTo = [{ email: toEmail, name: toName || "" }];
+    } else {
+      finalTo = null;
+    }
+
+    // -------- Validaciones --------
+    if (!finalTo || finalTo.length === 0) {
+      res.status(400).json({
+        success: false,
+        error: "Falta el campo requerido: to (array) o toEmail (string)"
+      });
+      return;
+    }
+
+    if (!subject) {
+      res.status(400).json({
+        success: false,
+        error: "Falta el campo requerido: subject"
       });
       return;
     }
 
     if (!textContent && !htmlContent) {
-      res.status(400).json({ 
-        success: false, 
-        error: "Debes proporcionar al menos textContent o htmlContent" 
+      res.status(400).json({
+        success: false,
+        error: "Debes proporcionar al menos textContent o htmlContent"
       });
       return;
     }
 
-    // Configura la API de Brevo
-    const apiInstance = new TransactionalEmailsApi();
-    apiInstance.setApiKey(0, process.env.BREVO_API_KEY || "");
+    if (!process.env.BREVO_API_KEY) {
+      res.status(500).json({
+        success: false,
+        error: "API key de Brevo no configurada"
+      });
+      return;
+    }
 
-    // Construye el email
-    const sendSmtpEmail = new SendSmtpEmail();
-    sendSmtpEmail.subject = subject;
-    sendSmtpEmail.sender = { 
-      name: senderName, 
-      email: senderEmail 
-    };
-    sendSmtpEmail.to = [{ 
-      email: toEmail, 
-      name: toName || "" 
-    }];
+    // -------- Configura la API de Brevo --------
+    const api = new TransactionalEmailsApi();
+    api.setApiKey(TransactionalEmailsApiApiKeys.apiKey, process.env.BREVO_API_KEY);
 
-    // Asigna contenido (prioridad a HTML si ambos están presentes)
+    // -------- Construye el email --------
+    const email = new SendSmtpEmail();
+    email.subject = subject;
+    email.sender = finalSender;
+    email.to = finalTo;
+
+    // Opcionales - replyTo (soporta ambos formatos)
+    if (replyTo) {
+      email.replyTo = replyTo;
+    } else if (replyToEmail) {
+      email.replyTo = { email: replyToEmail, name: replyToName || "" };
+    }
+
+    // Headers
+    if (headers && typeof headers === "object") {
+      email.headers = headers;
+    }
+
+    // Adjuntos (soporta ambos formatos)
+    const finalAttachments = attachment || attachments;
+    if (finalAttachments && Array.isArray(finalAttachments)) {
+      email.attachment = finalAttachments;
+    }
+
+    // Prioriza HTML si se provee, sino texto
     if (htmlContent) {
-      sendSmtpEmail.htmlContent = htmlContent;
-    }
-    if (textContent) {
-      sendSmtpEmail.textContent = textContent;
+      email.htmlContent = htmlContent;
+    } else {
+      email.textContent = textContent!;
     }
 
-    // Envía el email
-    const result = await apiInstance.sendTransacEmail(sendSmtpEmail);
-    
-    console.log("Email enviado exitosamente:", result.body);
-    
-    res.json({ 
-      success: true, 
+    // -------- Envía el email --------
+    const result = await api.sendTransacEmail(email);
+
+    res.status(201).json({
+      success: true,
       message: "Email enviado correctamente",
-      data: result.body,
-      messageId: result.body.messageId
+      messageId: result.body?.messageId,
+      raw: result.body
     });
-  } catch (error: any) {
-    console.error("Error enviando email:", error);
-    
-    // Manejo específico de errores de Brevo
-    const errorMessage = error.response?.body?.message || error.message || "Error al enviar email";
-    const errorCode = error.response?.body?.code || error.code;
-    
-    res.status(error.status || 500).json({ 
-      success: false, 
-      error: errorMessage,
-      code: errorCode
+  } catch (err: any) {
+    console.error("Error enviando email:", err);
+
+    // Extrae posible body de la respuesta de Brevo
+    const brevoErr = err.response?.body || {};
+    const message = brevoErr.message || err.message || "Error desconocido al enviar email";
+    const code = brevoErr.code || err.code || "UNKNOWN_ERROR";
+
+    res.status(err.status || 500).json({
+      success: false,
+      error: message,
+      code,
+      details: brevoErr
     });
   }
 };
-
-
-
