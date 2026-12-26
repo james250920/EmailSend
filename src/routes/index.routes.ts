@@ -1,13 +1,10 @@
 import { Router } from "express";
-import { sendEmail } from "../controllers/sendEmail";
-import { createContact } from "../controllers/createContact";
+import { contact } from "../controllers/contact";
+import { rateLimit } from "../middleware/rateLimit";
 
 const router = Router();
 
-// Rutas de email
-router.post("/send-email", sendEmail);
-
-// Rutas de contactos
-router.post("/create-contact", createContact);
+// Portfolio contact form: 5 messages per visitor every 15 minutes
+router.post("/contact", rateLimit({ max: 5, windowMs: 15 * 60 * 1000 }), contact);
 
 export default router;
